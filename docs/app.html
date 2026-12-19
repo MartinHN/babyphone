@@ -293,6 +293,13 @@
     listening for, and it costs real CPU to run continuously. Turn it on only
     if you're hearing genuine feedback/echo (e.g. push-to-talk audio being
     picked back up by the broadcaster's own mic).</p>
+    <div style="text-align:left; margin-top:4px;">
+      <label for="micGainSlider" style="font-size:0.85rem; color:#444;">Mic gain boost: <span id="micGainValue">1.0×</span></label>
+      <input type="range" id="micGainSlider" min="1" max="8" step="0.5" value="1" class="w-full" />
+    </div>
+    <p class="text-muted" style="text-align:left; margin-top:-4px;">Digital boost
+    applied to the broadcaster's mic before sending (with a limiter to avoid
+    clipping). Takes effect the next time you start broadcasting. 1× = off.</p>
     <div class="row" style="justify-content:flex-start;">
       <input type="checkbox" id="listenerVoxToggle" />
       <label for="listenerVoxToggle">Voice-activated sending (broadcaster mutes when quiet)</label>
@@ -554,6 +561,7 @@ const userConf = {
     preferredMonitorCameraId: "micStreamPreferredMonitorCameraId",
     echoCancellation: "micStreamEchoCancellation",
     wakeLockEnabled: "micStreamWakeLockEnabled",
+    micGain: "micStreamMicGain",
   },
   get(name) { return localStorage.getItem(this.KEYS[name]); },
   set(name, value) { localStorage.setItem(this.KEYS[name], value); },
@@ -843,6 +851,8 @@ function defaultDeviceName() {
 }
 
 let bcLocalStream = null;
+let bcRawMicStream = null; // raw getUserMedia stream when a gain stage sits in front of bcLocalStream
+let bcGainCtx = null;
 let bcWs = null;
 let manualBcPc = null; // used only when signalingMethod === "manual"
 const bcPeers = new Map(); // listenerId -> RTCPeerConnection
@@ -1032,6 +1042,36 @@ function setupBroadcasterMediaSession() {
   navigator.mediaSession.playbackState = "playing";
 }
 
+// Optional digital boost: raw mic -> GainNode -> limiter -> MediaStreamDestination,
+// and the destination's stream replaces bcLocalStream as what gets sent. The
+// anchor <audio> keeps the page "playing", so the context keeps running with
+// the screen locked; statechange also resumes it defensively.
+function applyMicGainStage() {
+  const gain = Number(micGainSlider.value);
+  if (!(gain > 1) || !bcLocalStream) return;
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ctx.createMediaStreamSource(bcLocalStream);
+    const g = ctx.createGain();
+    g.gain.value = gain;
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -6;
+    limiter.knee.value = 0;
+    limiter.ratio.value = 20;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.15;
+    const dest = ctx.createMediaStreamDestination();
+    src.connect(g); g.connect(limiter); limiter.connect(dest);
+    ctx.onstatechange = () => { if (ctx.state === "suspended" || ctx.state === "interrupted") ctx.resume().catch(() => {}); };
+    ctx.resume().catch(() => {});
+    bcRawMicStream = bcLocalStream;
+    bcGainCtx = ctx;
+    bcLocalStream = dest.stream;
+  } catch (err) {
+    console.warn("Mic gain stage failed — sending raw mic:", err.message);
+  }
+}
+
 async function bcCaptureMicAndPrepare() {
   // Start before the await below: play() needs the tap's user activation,
   // which can expire while the mic permission prompt is open.
@@ -1058,6 +1098,7 @@ async function bcCaptureMicAndPrepare() {
       },
       video: false,
     });
+    applyMicGainStage();
   } catch (err) {
     bcSetStatus("Mic access denied: " + err.message, "error");
     stopMediaAnchor();
@@ -1123,6 +1164,8 @@ function bcStop() {
   document.getElementById("manualBcAnswerStep").classList.add("hidden");
   document.getElementById("manualBcPasteText").value = "";
   if (bcLocalStream) { bcLocalStream.getTracks().forEach((t) => t.stop()); bcLocalStream = null; }
+  if (bcRawMicStream) { bcRawMicStream.getTracks().forEach((t) => t.stop()); bcRawMicStream = null; }
+  if (bcGainCtx) { bcGainCtx.close().catch(() => {}); bcGainCtx = null; }
   document.getElementById("bcIncomingAudio").srcObject = null;
   document.getElementById("talkbackIncoming").textContent = "";
   renderListenerCount();
@@ -1574,6 +1617,16 @@ const echoCancelToggle = document.getElementById("echoCancelToggle");
 echoCancelToggle.checked = userConf.get("echoCancellation") === "true"; // defaults off (unchecked) if never set
 echoCancelToggle.addEventListener("change", () => {
   userConf.set("echoCancellation", echoCancelToggle.checked);
+});
+
+const micGainSlider = document.getElementById("micGainSlider");
+const micGainValue = document.getElementById("micGainValue");
+const savedMicGain = userConf.get("micGain");
+if (savedMicGain !== null) micGainSlider.value = savedMicGain;
+micGainValue.textContent = Number(micGainSlider.value).toFixed(1) + "×";
+micGainSlider.addEventListener("input", () => {
+  micGainValue.textContent = Number(micGainSlider.value).toFixed(1) + "×";
+  userConf.set("micGain", micGainSlider.value);
 });
 
 function sendVoxConfig() {

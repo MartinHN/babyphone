@@ -50,10 +50,15 @@ ssh "$HOST" "mkdir -p '$REMOTE_DIR/docs'"
 
 # Copy the runtime files. --delete on docs/ so removed static assets don't linger.
 # node_modules is NOT copied (built for the wrong arch / not in the repo) — deps
-# are installed on the Pi below. certs/ carries the persisted cert + access token.
+# are installed on the Pi below. certs/ is handled separately (see below).
 rsync -av --delete \
-  server.js package.json docs certs \
+  server.js package.json docs \
   "$HOST:$REMOTE_DIR/"
+
+# certs/ holds state that lives on the Pi (access-token.txt, turn-config.json,
+# the cert). NEVER --delete here, and never overwrite what the Pi already has —
+# only seed files that are missing remotely.
+rsync -av --ignore-existing certs "$HOST:$REMOTE_DIR/"
 
 # Ship only bun's lockfile. Leaving a stray package-lock.json / pnpm-lock.yaml in
 # the remote dir makes bun try to migrate it on every install, which trips
