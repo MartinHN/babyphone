@@ -220,7 +220,7 @@
   <div id="settingsOverlay" class="hidden"></div>
   <div id="settingsMenu" class="hidden">
     <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:16px;">
-      <strong style="font-size:1.05rem;">Settings <span id="appVersion" class="text-muted" style="font-size:0.75rem; font-weight:normal;">v9</span></strong>
+      <strong style="font-size:1.05rem;">Settings <span id="appVersion" class="text-muted" style="font-size:0.75rem; font-weight:normal;">v10</span></strong>
       <button id="closeSettingsBtn" aria-label="Close">✕</button>
     </div>
 
@@ -2512,6 +2512,22 @@ function openSocket() {
     return;
   }
   const token = getAccessToken();
+  // Retire the previous socket and peer connection before building new ones.
+  // Otherwise a zombie socket (dead before a screen lock, "closing" minutes
+  // later) keeps live handlers: its late onclose kills the NEW connection,
+  // and offers meant for the new session land on the stale peer connection
+  // (createAnswer InvalidStateError). A fresh listener id means the
+  // broadcaster builds a brand-new peer connection anyway.
+  if (ws) {
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    try { ws.close(); } catch {}
+  }
+  if (lsPc) {
+    lsPc.onconnectionstatechange = null;
+    try { lsPc.close(); } catch {}
+    lsPc = null;
+  }
+  teardownTalkback();
   ws = new WebSocket(`wss://${addr}${token ? "?token=" + encodeURIComponent(token) : ""}`);
 
   ws.onopen = () => {
@@ -2522,6 +2538,7 @@ function openSocket() {
   };
 
   ws.onmessage = async (event) => {
+    if (event.target !== ws) return; // stale socket
     const msg = JSON.parse(event.data);
     if (msg.type === "pong") {
       lastPongAt = Date.now();
@@ -2586,12 +2603,13 @@ function openSocket() {
     }
   };
 
-  ws.onclose = () => {
+  ws.onclose = (event) => {
+    if (event.target !== ws) return; // stale socket
     stopHeartbeat();
     maybeShowOpenServerPageBtn();
     if (shouldStayConnected) scheduleReconnect(false, lastDropReason === "heartbeat timeout" ? lastDropReason : "signaling socket closed");
   };
-  ws.onerror = () => ws.close();
+  ws.onerror = (event) => event.target.close();
 }
 
 // Shared by both signaling modes: the WebRTC mechanics of the listener's
@@ -2674,8 +2692,13 @@ function startManualListen() {
 // down — both just answer over the WebSocket, no QR/ICE-gathering wait
 // involved (that's specific to the manual-mode branch, which stays separate).
 async function createAndSendWsAnswer() {
-  const answer = await lsPc.createAnswer();
-  await lsPc.setLocalDescription(answer);
+  const pc = lsPc;
+  // The offer may be stale by the time we get here (socket/pc replaced while
+  // awaiting) — answering it would throw or write to a dead socket.
+  if (!pc || pc.signalingState !== "have-remote-offer") return;
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  if (pc !== lsPc || !ws || ws.readyState !== WebSocket.OPEN) return;
   ws.send(JSON.stringify({ type: "answer", sdp: answer.sdp }));
 }
 
