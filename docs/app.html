@@ -220,7 +220,7 @@
   <div id="settingsOverlay" class="hidden"></div>
   <div id="settingsMenu" class="hidden">
     <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:16px;">
-      <strong style="font-size:1.05rem;">Settings <span id="appVersion" class="text-muted" style="font-size:0.75rem; font-weight:normal;">v8</span></strong>
+      <strong style="font-size:1.05rem;">Settings <span id="appVersion" class="text-muted" style="font-size:0.75rem; font-weight:normal;">v9</span></strong>
       <button id="closeSettingsBtn" aria-label="Close">✕</button>
     </div>
 
@@ -2067,7 +2067,7 @@ document.addEventListener("visibilitychange", () => {
   // — the broadcaster has its own separate WS reconnect, unrelated to tab
   // visibility, so it doesn't belong here.
   if (shouldStayConnected && (!lsPc || lsPc.connectionState === "failed" || lsPc.connectionState === "disconnected" || lsPc.connectionState === "closed")) {
-    scheduleReconnect(true);
+    scheduleReconnect(true, "connection dead on return to page");
   }
 });
 
@@ -2145,7 +2145,7 @@ function checkDigitalSilence(now) {
   if (now - meterLastSilenceRecovery > SILENCE_RECOVERY_RETRY_MS) {
     meterLastSilenceRecovery = now;
     if (audioEl.srcObject && audioEl.paused) audioEl.play().catch(() => {});
-    else scheduleReconnect(true);
+    else scheduleReconnect(true, "received audio is silent");
   }
 }
 
@@ -2250,6 +2250,7 @@ function startHeartbeat() {
   heartbeatWatchdog = setInterval(() => {
     if (Date.now() - lastPongAt > HEARTBEAT_TIMEOUT_MS) {
       console.warn("Heartbeat timed out — signaling socket looks dead, forcing reconnect");
+      lastDropReason = "heartbeat timeout";
       if (ws) ws.close();
     }
   }, 2000);
@@ -2310,7 +2311,7 @@ function startStatsWatchdog() {
           }
           console.warn("Audio track stalled and data channel not open — forcing reconnect");
           staleStatsCount = 0;
-          scheduleReconnect(true);
+          scheduleReconnect(true, "audio bytes stalled");
         }
       } else {
         staleStatsCount = 0;
@@ -2489,12 +2490,14 @@ function disconnect() {
   setLsState("idle", "Disconnected");
 }
 
-function scheduleReconnect(immediate) {
+let lastDropReason = "";
+function scheduleReconnect(immediate, reason) {
   if (!shouldStayConnected) return;
+  if (reason) lastDropReason = reason;
   clearTimeout(reconnectTimer);
   const delay = immediate ? 250 : Math.min(500 * 2 ** reconnectAttempt, 5000);
   reconnectAttempt++;
-  setLsState("lost", `Reconnecting in ${Math.round(delay / 1000)}s...`);
+  setLsState("lost", `Reconnecting in ${Math.round(delay / 1000)}s... (${lastDropReason || "unknown cause"})`);
   stopHeartbeat();
   reconnectTimer = setTimeout(() => {
     if (shouldStayConnected) openSocket();
@@ -2586,7 +2589,7 @@ function openSocket() {
   ws.onclose = () => {
     stopHeartbeat();
     maybeShowOpenServerPageBtn();
-    if (shouldStayConnected) scheduleReconnect(false);
+    if (shouldStayConnected) scheduleReconnect(false, lastDropReason === "heartbeat timeout" ? lastDropReason : "signaling socket closed");
   };
   ws.onerror = () => ws.close();
 }
@@ -2651,7 +2654,7 @@ function attachLsConnectionHandlers(conn) {
         setLsState("lost", "Broadcaster disconnected — scan a new QR to reconnect");
       } else {
         setLsState("lost", "Connection lost — reconnecting...");
-        if (shouldStayConnected) scheduleReconnect(false);
+        if (shouldStayConnected) scheduleReconnect(false, "peer connection " + conn.connectionState);
       }
     }
   };
