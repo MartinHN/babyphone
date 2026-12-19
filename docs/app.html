@@ -75,7 +75,8 @@
   .manual-qr-block textarea { width: 100%; height: 70px; font-family: monospace; font-size: 11px; margin-top: 6px; box-sizing: border-box; }
   .manual-qr-block details { margin-top: 10px; }
   .manual-qr-block summary { cursor: pointer; font-size: 0.85rem; color: #444; }
-  #burgerBtn { font-size: 1.4rem; padding: 6px 12px; border: 1px solid #ccc; background: white; line-height: 1; }
+  /* Positioned + z-index so the animated (transformed) avatar/sticker neighbours can never paint over it. */
+  #burgerBtn { position: relative; z-index: 10; font-size: 1.4rem; padding: 6px 12px; border: 1px solid #ccc; background: white; line-height: 1; }
   #settingsOverlay { position: fixed; inset: 0; background: rgba(0,0,0,0.4); z-index: 100; }
   #settingsMenu { position: fixed; top: 0; right: 0; height: 100%; width: 85%; max-width: 360px; background: white; box-shadow: -4px 0 16px rgba(0,0,0,0.15); z-index: 101; padding: 20px; overflow-y: auto; box-sizing: border-box; text-align: left; }
   #helpModal { position: fixed; top: 0; right: 0; height: 100%; width: 85%; max-width: 360px; background: white; box-shadow: -4px 0 16px rgba(0,0,0,0.15); z-index: 101; padding: 20px; overflow-y: auto; box-sizing: border-box; text-align: left; }
@@ -210,7 +211,6 @@
     <div id="niloTitleRow" style="display:flex; align-items:center; gap:var(--gap-sm); flex:1; justify-content:center;">
       <div class="nilo-flank nilo-flank-left" aria-hidden="true"></div>
       <h1 id="niloTitle"><span class="nilo-sparkle">✨</span> NiloPhone <span class="nilo-sparkle">✨</span></h1>
-      <div id="appVersion" class="text-muted" style="font-size:0.7rem; text-align:center; margin-top:-6px;">v6</div>
       <div class="nilo-flank nilo-flank-right" aria-hidden="true"></div>
     </div>
     <button id="burgerBtn" aria-label="Settings" style="flex-shrink:0;">☰</button>
@@ -220,7 +220,7 @@
   <div id="settingsOverlay" class="hidden"></div>
   <div id="settingsMenu" class="hidden">
     <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:16px;">
-      <strong style="font-size:1.05rem;">Settings</strong>
+      <strong style="font-size:1.05rem;">Settings <span id="appVersion" class="text-muted" style="font-size:0.75rem; font-weight:normal;">v7</span></strong>
       <button id="closeSettingsBtn" aria-label="Close">✕</button>
     </div>
 
