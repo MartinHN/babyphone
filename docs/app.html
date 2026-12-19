@@ -861,11 +861,7 @@ let voxEnabled = false;
 let voxAudioContext = null;
 let voxAnalyser = null;
 let voxSource = null;
-let voxRafId = null;
 let voxGateOpen = true;
-let voxLastAboveThresholdAt = 0;
-let voxDataArray = null; // allocated once in startVox, reused every tick instead of per-frame
-let voxLastTickTime = 0;
 
 function voxApplyGate(open) {
   if (open === voxGateOpen) return;
@@ -879,56 +875,69 @@ function voxApplyGate(open) {
     : "";
 }
 
-function voxTick() {
-  if (!voxEnabled || !voxAnalyser) return;
-  voxRafId = requestAnimationFrame(voxTick);
-
-  // The gate has a 1.5s hold time (VOX_HOLD_MS) before it can close, and
-  // opens instantly regardless of tick rate — nothing meaningful is lost by
-  // checking level ~12 times a second instead of 60. That's real, continuous
-  // CPU work (this runs the whole time VOX is enabled) for no perceptible
-  // difference in gating behavior.
-  const now = Date.now();
-  if (now - voxLastTickTime < 80) return;
-  voxLastTickTime = now;
-
-  voxAnalyser.getByteTimeDomainData(voxDataArray);
-  let sumSquares = 0;
-  for (let i = 0; i < voxDataArray.length; i++) {
-    const norm = (voxDataArray[i] - 128) / 128;
-    sumSquares += norm * norm;
+// Level detection runs in an AudioWorklet, on the audio thread. The old
+// requestAnimationFrame loop stopped completely as soon as the screen turned
+// off, which froze the gate in whatever state it was in — if it was closed
+// ("quiet"), crying was never sent. The worklet keeps running while the
+// screen is locked; it only posts a message when the gate should change.
+const VOX_WORKLET_SRC = `
+class VoxProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.threshold = 0.02; this.holdMs = ${VOX_HOLD_MS};
+    this.open = true; this.lastAbove = currentTime * 1000;
+    this.port.onmessage = (e) => { if (e.data.threshold) this.threshold = e.data.threshold; };
   }
-  const rms = Math.sqrt(sumSquares / voxDataArray.length);
-  if (rms > voxThresholdRms) {
-    voxLastAboveThresholdAt = now;
-    if (!voxGateOpen) voxApplyGate(true);
-  } else if (voxGateOpen && now - voxLastAboveThresholdAt > VOX_HOLD_MS) {
-    voxApplyGate(false);
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    let sum = 0;
+    for (let i = 0; i < ch.length; i++) sum += ch[i] * ch[i];
+    const rms = Math.sqrt(sum / ch.length), now = currentTime * 1000;
+    if (rms > this.threshold) {
+      this.lastAbove = now;
+      if (!this.open) { this.open = true; this.port.postMessage(true); }
+    } else if (this.open && now - this.lastAbove > this.holdMs) {
+      this.open = false; this.port.postMessage(false);
+    }
+    return true;
   }
 }
+registerProcessor("vox-processor", VoxProcessor);
+`;
+let voxNode = null;
+let voxSilentSink = null;
 
-function startVox(stream) {
+async function startVox(stream) {
   stopVox();
   if (!stream || stream.getAudioTracks().length === 0) return;
   try {
-    voxAudioContext = new (window.AudioContext || window.webkitAudioContext)();
-    voxSource = voxAudioContext.createMediaStreamSource(stream);
-    voxAnalyser = voxAudioContext.createAnalyser();
-    voxAnalyser.fftSize = 512;
-    voxDataArray = new Uint8Array(voxAnalyser.fftSize);
-    voxSource.connect(voxAnalyser);
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    voxAudioContext = ctx;
+    const url = URL.createObjectURL(new Blob([VOX_WORKLET_SRC], { type: "text/javascript" }));
+    await ctx.audioWorklet.addModule(url);
+    URL.revokeObjectURL(url);
+    if (voxAudioContext !== ctx) return; // stopVox() ran while loading
+    voxSource = ctx.createMediaStreamSource(stream);
+    voxNode = new AudioWorkletNode(ctx, "vox-processor");
+    voxNode.port.postMessage({ threshold: voxThresholdRms });
+    voxNode.port.onmessage = (e) => voxApplyGate(e.data);
+    // A worklet only runs while connected toward the destination; route it
+    // through a zero-gain node so nothing is actually played back.
+    voxSilentSink = ctx.createGain();
+    voxSilentSink.gain.value = 0;
+    voxSource.connect(voxNode).connect(voxSilentSink).connect(ctx.destination);
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
     voxGateOpen = true; // start open — assume speech until proven quiet, so we don't clip the start of a sound
-    voxLastAboveThresholdAt = Date.now();
     document.getElementById("voxStatus").textContent = "🎙️ Voice detected — sending";
-    voxTick();
   } catch (err) {
     console.warn("VOX setup failed:", err.name, err.message);
   }
 }
 
 function stopVox() {
-  if (voxRafId) cancelAnimationFrame(voxRafId);
-  voxRafId = null;
+  if (voxNode) { try { voxNode.port.onmessage = null; voxNode.disconnect(); } catch {} voxNode = null; }
+  if (voxSilentSink) { try { voxSilentSink.disconnect(); } catch {} voxSilentSink = null; }
   if (voxSource) { try { voxSource.disconnect(); } catch {} voxSource = null; }
   if (voxAudioContext) { try { voxAudioContext.close(); } catch {} voxAudioContext = null; }
   voxAnalyser = null;
@@ -1004,7 +1013,29 @@ function primeVideoPermission() {
 // and update the (mode-agnostic) parts of the UI. Returns false on denial —
 // callers should just return early in that case, everything's already
 // handled here (status message, re-enabling the button).
+// Broadcaster's notification: shows "Broadcasting", and its Stop ends the broadcast.
+function setupBroadcasterMediaSession() {
+  if (!("mediaSession" in navigator)) return;
+  if (shouldStayConnected) return; // also listening: keep the listener's controls
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: "NiloPhone — broadcasting",
+    artist: deviceNameInput.value || "NiloPhone",
+    artwork: [
+      { src: "icons/icon-192.png", sizes: "192x192", type: "image/png" },
+      { src: "icons/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+  });
+  // Pause/play are no-ops: the anchor must keep playing to keep the tab alive.
+  navigator.mediaSession.setActionHandler("play", () => {});
+  navigator.mediaSession.setActionHandler("pause", () => {});
+  navigator.mediaSession.setActionHandler("stop", () => bcStop());
+  navigator.mediaSession.playbackState = "playing";
+}
+
 async function bcCaptureMicAndPrepare() {
+  // Start before the await below: play() needs the tap's user activation,
+  // which can expire while the mic permission prompt is open.
+  startMediaAnchor(setupBroadcasterMediaSession);
   bcStartBtn.disabled = true;
   deviceNameInput.disabled = true;
   iceServers = buildIceServers();
@@ -1029,6 +1060,7 @@ async function bcCaptureMicAndPrepare() {
     });
   } catch (err) {
     bcSetStatus("Mic access denied: " + err.message, "error");
+    stopMediaAnchor();
     bcStartBtn.disabled = false;
     deviceNameInput.disabled = false;
     return false;
@@ -1085,6 +1117,7 @@ function bcStop() {
   stopVox();
   voxEnabled = false;
   mainAudioSenders.clear();
+  stopMediaAnchor();
   document.getElementById("manualBcFlow").classList.add("hidden");
   document.getElementById("manualBcOfferStep").classList.add("hidden");
   document.getElementById("manualBcAnswerStep").classList.add("hidden");
@@ -1827,6 +1860,59 @@ function ensureAlertAudioContext() {
   }
 }
 
+// --- Background "media anchor" -------------------------------------------
+// Chrome on Android doesn't treat an <audio> playing a WebRTC MediaStream as
+// media playback: WebRTC stays out of MediaSession, so no media notification
+// and no foreground service — and when the screen locks the OS is free to
+// freeze/kill the tab. A normal file-backed <audio> (>5 s long, not muted)
+// DOES get that treatment. So we loop an inaudible generated WAV alongside
+// the live stream; it holds the media notification + background
+// status, and the WebRTC audio rides along. Must be started from a gesture.
+let mediaAnchorEl = null;
+
+function makeNearSilentWavUrl(seconds = 10, rate = 8000) {
+  const n = seconds * rate;
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); str(8, "WAVE");
+  str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true); v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, n * 2, true);
+  // ±1 LSB dither (~-90 dB): inaudible, but not pure digital silence, in
+  // case any layer decides a perfectly silent stream "isn't really playing".
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, (Math.random() * 3 | 0) - 1, true);
+  return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+}
+
+function startMediaAnchor(onPlaying = () => { setupMediaSession(); setMediaPlaybackState("playing"); }) {
+  try {
+    if (!mediaAnchorEl) {
+      mediaAnchorEl = new Audio(makeNearSilentWavUrl());
+      mediaAnchorEl.loop = true;
+      mediaAnchorEl.setAttribute("playsinline", "");
+    }
+    mediaAnchorEl.muted = false; // muted media doesn't count as playing
+    mediaAnchorEl.volume = 1;    // the file itself is near-silent
+    mediaAnchorEl.play()
+      .then(onPlaying)
+      .catch((err) => console.warn("media anchor play() blocked:", err.message));
+  } catch (err) {
+    console.warn("Could not start media anchor:", err.message);
+  }
+}
+
+// Shared by listening and broadcasting (relay mode can run both at once):
+// only actually stop once neither is active, otherwise hand the
+// notification back to whichever one is still running.
+function stopMediaAnchor() {
+  if (shouldStayConnected) { setupMediaSession(); return; }
+  if (bcShouldStayConnected) { setupBroadcasterMediaSession(); return; }
+  if (mediaAnchorEl) mediaAnchorEl.pause();
+  setMediaPlaybackState("none");
+}
+
 function playAlertTone() {
   try {
     if (!alertAudioCtx) ensureAlertAudioContext();
@@ -1894,6 +1980,9 @@ document.addEventListener("visibilitychange", () => {
   // actually stopped.
   if (shouldStayConnected && audioEl.srcObject && audioEl.paused) {
     audioEl.play().catch(() => {});
+  }
+  if (shouldStayConnected && mediaAnchorEl && mediaAnchorEl.paused) {
+    mediaAnchorEl.play().catch(() => {});
   }
   // The reconnect check below is listener-specific (lsPc, scheduleReconnect)
   // — the broadcaster has its own separate WS reconnect, unrelated to tab
@@ -2225,6 +2314,7 @@ function setLsState(state, message) {
 // background notification permission are all identical regardless of mode.
 function lsPrepareConnection() {
   ensureAlertAudioContext();
+  startMediaAnchor(); // needs this gesture; keeps the tab alive when the screen locks
   requestWakeLock();
   iceServers = buildIceServers();
   ensureNotificationPermission().then((granted) => {
@@ -2269,6 +2359,7 @@ function disconnect() {
   document.getElementById("manualLsAnswerStep").classList.add("hidden");
   document.getElementById("manualLsPasteText").value = "";
   releaseWakeLock();
+  stopMediaAnchor();
   clearStatusNotification();
   stopHeartbeat();
   selectedBroadcasterId = null;
@@ -2527,7 +2618,12 @@ document.getElementById("manualLsCopyAnswerBtn").addEventListener("click", (e) =
 
 connectBtn.addEventListener("click", () => {
   if (signalingMethod === "manual") startManualListen();
-  else connect();
+  else {
+    connect(); // already takes the wake lock (lsPrepareConnection)
+    // In relay mode, automatically start broadcasting without needing a
+    // separate click. Guarded so a second Connect tap doesn't capture the mic twice.
+    if (!bcLocalStream) bcStart();
+  }
 });
 wakeToggle.addEventListener("change", () => {
   userConf.set("wakeLockEnabled", wakeToggle.checked);
