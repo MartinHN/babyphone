@@ -3,7 +3,7 @@
 // signaling or WebRTC media traffic, only the static app shell, so the
 // page always tries the network first for everything that matters.
 
-const CACHE = "mic-stream-shell-v5";
+const CACHE = "mic-stream-shell-v6";
 const SHELL_FILES = [
   "app.html",
   "manifest.json",

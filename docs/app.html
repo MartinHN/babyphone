@@ -210,7 +210,7 @@
     <div id="niloTitleRow" style="display:flex; align-items:center; gap:var(--gap-sm); flex:1; justify-content:center;">
       <div class="nilo-flank nilo-flank-left" aria-hidden="true"></div>
       <h1 id="niloTitle"><span class="nilo-sparkle">✨</span> NiloPhone <span class="nilo-sparkle">✨</span></h1>
-      <div id="appVersion" class="text-muted" style="font-size:0.7rem; text-align:center; margin-top:-6px;">v5</div>
+      <div id="appVersion" class="text-muted" style="font-size:0.7rem; text-align:center; margin-top:-6px;">v6</div>
       <div class="nilo-flank nilo-flank-right" aria-hidden="true"></div>
     </div>
     <button id="burgerBtn" aria-label="Settings" style="flex-shrink:0;">☰</button>
@@ -838,6 +838,9 @@ const deviceNameInput = document.getElementById("deviceName");
 deviceNameInput.value = userConf.get("deviceName") || defaultDeviceName();
 deviceNameInput.addEventListener("change", () => {
   userConf.set("deviceName", deviceNameInput.value.trim());
+  // Renaming mid-broadcast: re-register under the new name by cycling the
+  // signaling socket (the mic stays captured; listeners are re-matched).
+  if (bcLocalStream && bcWs && bcWs.readyState === WebSocket.OPEN) bcWs.close();
 });
 
 function defaultDeviceName() {
@@ -1078,7 +1081,6 @@ async function bcCaptureMicAndPrepare() {
   // which can expire while the mic permission prompt is open.
   startMediaAnchor(setupBroadcasterMediaSession);
   bcStartBtn.disabled = true;
-  deviceNameInput.disabled = true;
   iceServers = buildIceServers();
   try {
     // Browsers default echoCancellation/noiseSuppression/autoGainControl to
@@ -1579,7 +1581,8 @@ document.getElementById("manualBcPasteBtn").addEventListener("click", async () =
 });
 
 bcStartBtn.addEventListener("click", () => {
-  if (bcLocalStream) { bcStop(); return; }
+  if (bcLocalStream) { userConf.remove("lastMode"); bcStop(); return; }
+  if (signalingMethod === "relay") userConf.set("lastMode", "broadcast");
   requestWakeLock();
   if (signalingMethod === "manual") bcStartManual();
   else bcStart();
@@ -1954,7 +1957,12 @@ function startMediaAnchor(onPlaying = () => { setupMediaSession(); setMediaPlayb
     mediaAnchorEl.volume = 1;    // the file itself is near-silent
     mediaAnchorEl.play()
       .then(onPlaying)
-      .catch((err) => console.warn("media anchor play() blocked:", err.message));
+      .catch((err) => {
+        console.warn("media anchor play() blocked:", err.message);
+        // No user gesture yet (e.g. auto-resumed after a reload): retry on the first touch.
+        const retry = () => { startMediaAnchor(onPlaying); };
+        document.addEventListener("pointerdown", retry, { once: true });
+      });
   } catch (err) {
     console.warn("Could not start media anchor:", err.message);
   }
@@ -2738,6 +2746,17 @@ if ("serviceWorker" in navigator) {
 // you at the bare mode picker with no sign anything was connected.
 // chooseBroadcaster() persists mode+broadcaster; changeMode() clears it on
 // intentional exit — so anything left on load means an unexpected cutoff.
+(function autoResumeBroadcast() {
+  if (signalingMethod !== "relay" || userConf.get("lastMode") !== "broadcast") return;
+  if (!getServerAddress()) return;
+  // Only when the mic permission is already granted — otherwise a prompt
+  // would pop up with no user action; leave the mode picker instead.
+  if (!navigator.permissions || !navigator.permissions.query) return;
+  navigator.permissions.query({ name: "microphone" }).then((p) => {
+    if (p.state === "granted" && !mode) selectMode("broadcast");
+  }).catch(() => {});
+})();
+
 (function autoResumeSession() {
   if (signalingMethod !== "relay") return; // manual/QR mode can't auto-resume without a fresh QR anyway
   const lastMode = userConf.get("lastMode");
@@ -2849,6 +2868,14 @@ function selectMode(m) {
   // server address is empty, connect() already handles that (shows an
   // error, leaves the Connect button available as a fallback to retry).
   if (m === "listen" && signalingMethod === "relay") connect();
+  // Same for broadcasting: no separate "Start" tap in relay mode. Remembered
+  // so a reload / OS-restarted PWA resumes broadcasting on its own (see
+  // autoResumeSession); an explicit Stop or Change mode forgets it.
+  if (m === "broadcast" && signalingMethod === "relay") {
+    userConf.set("lastMode", "broadcast");
+    requestWakeLock();
+    bcStart();
+  }
 }
 
 function changeMode() {
