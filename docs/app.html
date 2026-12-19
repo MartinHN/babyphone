@@ -210,6 +210,7 @@
     <div id="niloTitleRow" style="display:flex; align-items:center; gap:var(--gap-sm); flex:1; justify-content:center;">
       <div class="nilo-flank nilo-flank-left" aria-hidden="true"></div>
       <h1 id="niloTitle"><span class="nilo-sparkle">✨</span> NiloPhone <span class="nilo-sparkle">✨</span></h1>
+      <div id="appVersion" class="text-muted" style="font-size:0.7rem; text-align:center; margin-top:-6px;">v5</div>
       <div class="nilo-flank nilo-flank-right" aria-hidden="true"></div>
     </div>
     <button id="burgerBtn" aria-label="Settings" style="flex-shrink:0;">☰</button>
@@ -1831,6 +1832,9 @@ let lastPongAt = 0;
 const HEARTBEAT_INTERVAL_MS = 4000;
 const HEARTBEAT_TIMEOUT_MS = 9000;
 
+let lsDisconnectedAlertTimer = null;
+const LS_DISCONNECTED_ALERT_MS = 6000;
+
 let statsWatchdogInterval = null;
 let lastBytesReceived = -1;
 let staleStatsCount = 0;
@@ -2230,7 +2234,11 @@ function startStatsWatchdog() {
           // signal: rides the same transport, and WebRTC's ICE layer already
           // runs native keepalive underneath, so it's reliably accurate — no
           // custom ping/pong needed. Only a real stall if it's not open too.
-          const channelStale = !manualLsControlChannel || manualLsControlChannel.readyState !== "open";
+          // Exception: with voice-activated sending OFF the emitter always
+          // sends (Opus frames even for silence), so flat bytes are a real
+          // stall regardless of the data channel — the emitter's mic/app
+          // can die while the transport still looks healthy.
+          const channelStale = !manualLsControlChannel || manualLsControlChannel.readyState !== "open" || !listenerVoxToggle.checked;
 
           if (!channelStale) {
             staleStatsCount = 0;
@@ -2553,9 +2561,17 @@ function attachLsConnectionHandlers(conn) {
   };
 
   conn.onconnectionstatechange = () => {
+    if (conn.connectionState !== "disconnected") clearTimeout(lsDisconnectedAlertTimer);
     if (conn.connectionState === "connected") {
       setLsState("live");
     } else if (conn.connectionState === "disconnected") {
+      // Not a teardown, but don't stay silent either: "failed" can take 30s+
+      // to arrive. If it hasn't recovered after a few seconds, sound the
+      // alarm (it stops by itself if the connection comes back — "live").
+      clearTimeout(lsDisconnectedAlertTimer);
+      lsDisconnectedAlertTimer = setTimeout(() => {
+        if (conn === lsPc && conn.connectionState === "disconnected") triggerConnectionLostAlert();
+      }, LS_DISCONNECTED_ALERT_MS);
       // Transient — WebRTC's own ICE consent-freshness checks can self-heal
       // this on their own, often within a second or two. Deliberately NOT a
       // state transition — no teardown, no alarm, just a status-text nudge —

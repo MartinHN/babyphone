@@ -43,6 +43,7 @@ for f in server.js package.json docs; do
 done
 
 echo "Deploying to $HOST:$REMOTE_DIR"
+echo "App version: $(grep -oE 'id="appVersion"[^>]*>v[0-9]+' docs/app.html | grep -oE 'v[0-9]+$') (bump with scripts/bump-version.sh)"
 echo
 
 # Make sure the remote directory exists.
