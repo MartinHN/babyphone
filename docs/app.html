@@ -220,7 +220,7 @@
   <div id="settingsOverlay" class="hidden"></div>
   <div id="settingsMenu" class="hidden">
     <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:16px;">
-      <strong style="font-size:1.05rem;">Settings <span id="appVersion" class="text-muted" style="font-size:0.75rem; font-weight:normal;">v7</span></strong>
+      <strong style="font-size:1.05rem;">Settings <span id="appVersion" class="text-muted" style="font-size:0.75rem; font-weight:normal;">v8</span></strong>
       <button id="closeSettingsBtn" aria-label="Close">✕</button>
     </div>
 
@@ -2012,7 +2012,21 @@ function triggerConnectionLostAlert() {
   showStatusNotification("reconnecting", { audible: true });
 }
 
-function stopConnectionLostAlert() {
+// Digital-silence alarm (voice-activated sending OFF): the emitter always
+// sends audio, so a stream of exact zeros for a while means the audio path is
+// dead even if the connection looks fine (e.g. after a reconnect). This alarm
+// survives reconnects and only clears once real audio is heard again (or on
+// disconnect), so a "live" state alone can't silence it.
+let meterSilenceAlarm = false;
+let meterSilentSince = 0;
+let meterLastSilenceRecovery = 0;
+let meterFloatArray = null;
+const SILENCE_ALARM_MS = 10000;
+const SILENCE_RECOVERY_RETRY_MS = 30000;
+
+function stopConnectionLostAlert(force = false) {
+  if (meterSilenceAlarm && !force) return;
+  if (force) meterSilenceAlarm = false;
   if (alertLoopInterval) clearInterval(alertLoopInterval);
   alertLoopInterval = null;
   hasAlertedThisDrop = false;
@@ -2102,6 +2116,39 @@ function clearMeterCanvas() {
   meterCtx.fillRect(0, 0, rect.width, rect.height);
 }
 
+function checkDigitalSilence(now) {
+  if (!meterFloatArray || meterFloatArray.length !== meterAnalyser.fftSize) {
+    meterFloatArray = new Float32Array(meterAnalyser.fftSize);
+  }
+  meterAnalyser.getFloatTimeDomainData(meterFloatArray);
+  let peak = 0;
+  for (let i = 0; i < meterFloatArray.length; i++) {
+    const a = Math.abs(meterFloatArray[i]);
+    if (a > peak) peak = a;
+  }
+  if (peak > 1e-6) { // any real signal
+    meterSilentSince = 0;
+    if (meterSilenceAlarm) { meterSilenceAlarm = false; stopConnectionLostAlert(); }
+    return;
+  }
+  // Exact digital silence. With voice-activated sending ON this is normal
+  // (emitter muted when quiet), so only alarm when it's off.
+  if (listenerVoxToggle.checked || lsState !== "live") { meterSilentSince = 0; return; }
+  if (!meterSilentSince) meterSilentSince = now;
+  if (now - meterSilentSince < SILENCE_ALARM_MS) return;
+  if (!meterSilenceAlarm) {
+    console.warn("Received audio is digital silence — alarming");
+    meterSilenceAlarm = true;
+    triggerConnectionLostAlert();
+  }
+  // Try to heal: un-pause playback, then force a fresh connection (retrying periodically).
+  if (now - meterLastSilenceRecovery > SILENCE_RECOVERY_RETRY_MS) {
+    meterLastSilenceRecovery = now;
+    if (audioEl.srcObject && audioEl.paused) audioEl.play().catch(() => {});
+    else scheduleReconnect(true);
+  }
+}
+
 function drawMeter() {
   meterRAF = requestAnimationFrame(drawMeter);
   if (!meterAnalyser) return;
@@ -2114,6 +2161,8 @@ function drawMeter() {
   const now = performance.now();
   if (now - meterLastDrawTime < 66) return;
   meterLastDrawTime = now;
+
+  checkDigitalSilence(now);
 
   meterAnalyser.getByteTimeDomainData(meterDataArray);
   let sumSquares = 0;
@@ -2340,7 +2389,7 @@ function setLsState(state, message) {
       connectBtn.classList.remove("hidden");
       teardownMeter();
       stopStatsWatchdog();
-      stopConnectionLostAlert();
+      stopConnectionLostAlert(true);
       setMediaPlaybackState("none");
       setStatus(message || "Not connected", "");
       break;
@@ -2360,6 +2409,9 @@ function setLsState(state, message) {
       stopConnectionLostAlert();
       setStatus(message || `🔊 Live — receiving audio from "${selectedBroadcasterName}"`, "live");
       if (audioEl.srcObject) setupMeter(audioEl.srcObject);
+      // After a reconnect the element can be left paused (autoplay policy /
+      // OS interruption) while the stream itself flows — kick it.
+      if (audioEl.srcObject && audioEl.paused) audioEl.play().catch(() => {});
       setupMediaSession();
       setMediaPlaybackState("playing");
       showStatusNotification("live");
